@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inventario-ti"
+version = "0.1.0"
+description = "CLI de inventário de TI: coleta informações do sistema e gera relatório em JSON/CSV"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{ name = "Wender" }]
+keywords = ["inventario", "ti", "cli", "suporte", "infraestrutura"]
+# O núcleo usa apenas a biblioteca padrão; psutil é opcional.
+dependencies = []
+
+[project.optional-dependencies]
+psutil = ["psutil>=5.9"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+inventario-ti = "inventario_ti.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["inventario_ti*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

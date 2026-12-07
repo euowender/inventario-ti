@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Ambiente virtual
+.venv/
+venv/
+
+# Testes
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Relatórios gerados pela CLI
+relatorio_inventario.json
+relatorio_inventario.csv
+relatorio.json
+relatorio.csv
+relatorios/
+*.relatorio.json
+*.relatorio.csv

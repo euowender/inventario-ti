@@ -1,0 +1,11 @@
+# O inventario-ti usa apenas a biblioteca padrao do Python 3.
+# Nenhuma dependencia obrigatoria: este arquivo existe para documentar isso
+# e para permitir `pip install -r requirements.txt` sem surpresas.
+#
+# Opcional (melhora a coleta de memoria/portas/processos quando presente;
+# sem ele, os fallbacks com /proc, ss, netstat, ip e ps sao usados):
+# psutil>=5.9
+#
+# Desenvolvimento/testes:
+#   pip install pytest
+#   ou: pip install -e ".[dev]"
