@@ -11,6 +11,13 @@ from .coletores import montar_relatorio
 from .relatorio import escrever_csv, escrever_json
 
 
+def _inteiro_nao_negativo(valor: str) -> int:
+    numero = int(valor)
+    if numero < 0:
+        raise argparse.ArgumentTypeError("deve ser maior ou igual a 0")
+    return numero
+
+
 def construir_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="inventario-ti",
@@ -47,9 +54,9 @@ def construir_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--limite-processos",
-        type=int,
+        type=_inteiro_nao_negativo,
         default=10,
-        help="quantidade máxima de processos no relatório (padrão: 10)",
+        help="quantidade máxima de processos no relatório (padrão: 10; 0 = nenhum)",
     )
     parser.add_argument("--versao", action="version", version=f"%(prog)s {__version__}")
     return parser
@@ -60,14 +67,15 @@ def _resolver_saidas(formato: str, saida: str) -> dict[str, Path]:
     base = Path(saida)
     if saida.endswith(("/", "\\")) or base.is_dir():
         base = base / "relatorio_inventario"
-    # remove extensão conhecida para poder gerar .json/.csv de forma limpa
+    # remove extensão conhecida para poder gerar .json/.csv de forma limpa;
+    # outras extensões são preservadas (relatorio.v1 -> relatorio.v1.json)
     if base.suffix.lower() in {".json", ".csv"}:
         base = base.with_suffix("")
     saidas: dict[str, Path] = {}
     if formato in {"json", "ambos"}:
-        saidas["json"] = base.with_suffix(".json")
+        saidas["json"] = base.parent / (base.name + ".json")
     if formato in {"csv", "ambos"}:
-        saidas["csv"] = base.with_suffix(".csv")
+        saidas["csv"] = base.parent / (base.name + ".csv")
     return saidas
 
 
@@ -120,9 +128,10 @@ def imprimir_resumo(relatorio: dict, arquivo=None) -> None:
     )
     linha("Arquitetura:", sistema.get("arquitetura", ""))
     linha("CPU:", sistema.get("cpu_modelo") or sistema.get("processador") or "")
+    fisicos = sistema.get("cpu_fisicos")
     linha(
         "Núcleos (lógicos/fís.):",
-        f"{sistema.get('cpu_logicos')} / {sistema.get('cpu_fisicos')}",
+        f"{sistema.get('cpu_logicos')} / {fisicos if fisicos is not None else '—'}",
     )
     linha("Memória total:", _formatar_bytes(sistema.get("memoria_total_bytes")))
     linha(
@@ -137,7 +146,7 @@ def imprimir_resumo(relatorio: dict, arquivo=None) -> None:
         ", ".join(i.get("nome", "") for i in rede.get("interfaces", [])),
     )
     linha(
-        "Disco (/) livre/total:",
+        f"Disco ({raiz.get('ponto_montagem', '/')}) livre/total:",
         f"{_formatar_bytes(raiz.get('livre_bytes'))} / "
         f"{_formatar_bytes(raiz.get('total_bytes'))} "
         f"({raiz.get('usado_percentual')}% usado)",
@@ -148,11 +157,15 @@ def imprimir_resumo(relatorio: dict, arquivo=None) -> None:
     linha(f"Portas TCP em escuta ({len(portas)}):", portas_txt or "nenhuma detectada")
     if processos:
         top = processos[0]
-        linha(
-            "Processo topo (memória):",
-            f"{top.get('nome')} (pid {top.get('pid')}, "
-            f"{top.get('memoria_percentual')}% mem)",
-        )
+        if top.get("memoria_percentual") is not None:
+            linha(
+                "Processo topo (memória):",
+                f"{top.get('nome')} (pid {top.get('pid')}, "
+                f"{top.get('memoria_percentual')}% mem)",
+            )
+        else:
+            # Fallback /proc: há nomes/PIDs, mas sem métricas de memória.
+            linha("Processos coletados:", f"{len(processos)} (sem métricas de memória)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -161,22 +174,26 @@ def main(argv: list[str] | None = None) -> int:
 
     relatorio = montar_relatorio(
         incluir_processos=not args.sem_processos,
-        limite_processos=max(0, args.limite_processos),
+        limite_processos=args.limite_processos,
     )
 
     saidas = _resolver_saidas(args.formato, args.saida)
-    if "json" in saidas:
-        caminho = escrever_json(relatorio, saidas["json"])
-        print(f"Relatório JSON gerado: {caminho}")
-    if "csv" in saidas:
-        caminho = escrever_csv(relatorio, saidas["csv"])
-        print(f"Relatório CSV gerado: {caminho}")
+    escritores = {"json": escrever_json, "csv": escrever_csv}
+    falhas = 0
+    for formato, caminho in saidas.items():
+        try:
+            gerado = escritores[formato](relatorio, caminho)
+        except (OSError, TypeError, ValueError) as exc:
+            falhas += 1
+            print(f"Erro ao gerar o relatório {formato.upper()} em {caminho}: {exc}", file=sys.stderr)
+        else:
+            print(f"Relatório {formato.upper()} gerado: {gerado}")
 
     if args.resumo:
         print()
         imprimir_resumo(relatorio)
 
-    return 0
+    return 1 if falhas else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

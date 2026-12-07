@@ -4,18 +4,47 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def _escrever_atomico(destino: Path, escrever) -> Path:
+    """Escreve via arquivo temporário + rename (nunca deixa relatório parcial)."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporario = tempfile.mkstemp(
+        dir=str(destino.parent), prefix=destino.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as arquivo:
+            escrever(arquivo)
+        os.replace(temporario, destino)
+    except BaseException:
+        try:
+            os.unlink(temporario)
+        except OSError:
+            pass
+        raise
+    return destino
+
+
+def _escapar_formula_csv(valor: str) -> str:
+    """Neutraliza injeção de fórmula em planilhas (células iniciadas por =,+,-,@)."""
+    if valor and valor[0] in "=+-@\t\r":
+        return "'" + valor
+    return valor
 
 
 def escrever_json(relatorio: dict, caminho: str | Path) -> Path:
     """Escreve o relatório em JSON (UTF-8, indentado) e retorna o caminho."""
     destino = Path(caminho)
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    with destino.open("w", encoding="utf-8") as arquivo:
+
+    def _escrever(arquivo) -> None:
         json.dump(relatorio, arquivo, indent=2, ensure_ascii=False)
         arquivo.write("\n")
-    return destino
+
+    return _escrever_atomico(destino, _escrever)
 
 
 def _formatar_valor(valor: Any) -> str:
@@ -60,14 +89,17 @@ def escrever_csv(relatorio: dict, caminho: str | Path) -> Path:
     e abre bem em planilhas para conferência rápida.
     """
     destino = Path(caminho)
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    with destino.open("w", encoding="utf-8", newline="") as arquivo:
+
+    def _escrever(arquivo) -> None:
         escritor = csv.writer(arquivo)
         escritor.writerow(["secao", "chave", "valor"])
         for secao, conteudo in relatorio.items():
             if isinstance(conteudo, (dict, list)):
                 for chave, valor in _achatar(conteudo):
-                    escritor.writerow([secao, chave, valor])
+                    escritor.writerow([secao, chave, _escapar_formula_csv(valor)])
             else:
-                escritor.writerow([secao, "", _formatar_valor(conteudo)])
-    return destino
+                escritor.writerow(
+                    [secao, "", _escapar_formula_csv(_formatar_valor(conteudo))]
+                )
+
+    return _escrever_atomico(destino, _escrever)

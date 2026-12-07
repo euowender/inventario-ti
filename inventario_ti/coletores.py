@@ -79,7 +79,8 @@ def parse_cpuinfo(texto: str) -> dict:
             if core_id is not None:
                 ids_fisicos.add((physical_id, core_id))
             core_id = None
-        elif chave == "model name" and modelo is None:
+        elif chave in ("model name", "Model", "cpu model", "Hardware") and modelo is None:
+            # "model name" (x86) e "Model"/"Hardware" (ARM) nomeiam a CPU.
             modelo = valor
         elif chave == "physical id":
             physical_id = valor
@@ -111,8 +112,11 @@ def parse_proc_mounts(texto: str) -> list[dict]:
         if len(campos) < 4:
             continue
         dispositivo, ponto, tipo_fs, opcoes = campos[0], campos[1], campos[2], campos[3]
-        # /proc/mounts escapa espaços como \040
-        ponto = ponto.replace("\\040", " ")
+        # /proc/mounts escapa caracteres especiais em octal (\040 = espaço,
+        # \011 = tab, \012 = quebra de linha, \134 = barra invertida)
+        ponto = re.sub(
+            r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), ponto
+        )
         particoes.append(
             {
                 "dispositivo": dispositivo,
@@ -149,10 +153,14 @@ def parse_ss_output(texto: str) -> list[dict]:
         campos = linha.split()
         if len(campos) < 4:
             continue
-        estado = campos[0]
-        if estado.upper() not in {"LISTEN", "UNCONN"}:
+        # Algumas versões do ss prefixam a coluna Netid (tcp/udp).
+        desloc = 1 if campos[0].lower() in {"tcp", "udp"} else 0
+        if len(campos) < 4 + desloc:
             continue
-        endereco, porta = _extrair_endereco_porta(campos[3])
+        estado = campos[desloc]
+        if estado.upper() != "LISTEN":
+            continue
+        endereco, porta = _extrair_endereco_porta(campos[3 + desloc])
         if porta is None:
             continue
         processo = None
@@ -261,6 +269,70 @@ def parse_proc_net_tcp(texto: str, ipv6: bool = False) -> list[dict]:
     return portas
 
 
+def parse_netstat_windows(texto: str) -> list[dict]:
+    """Extrai portas TCP em escuta da saída de ``netstat -ano -p TCP`` (Windows).
+
+    Formato: ``TCP    0.0.0.0:135    0.0.0.0:0    LISTENING    1234``.
+    O netstat do Windows não traz o nome do processo, apenas o PID.
+    """
+    portas = []
+    for linha in texto.splitlines():
+        campos = linha.split()
+        if len(campos) < 5 or campos[0].upper() != "TCP":
+            continue
+        if campos[3].upper() != "LISTENING":
+            continue
+        endereco, porta = _extrair_endereco_porta(campos[1])
+        if porta is None:
+            continue
+        try:
+            pid: int | None = int(campos[4])
+        except ValueError:
+            pid = None
+        portas.append(
+            {
+                "protocolo": "tcp",
+                "endereco": endereco,
+                "porta": porta,
+                "estado": "LISTEN",
+                "processo": None,
+                "pid": pid,
+            }
+        )
+    return portas
+
+
+def parse_vm_stat(texto: str, tamanho_pagina: int) -> dict:
+    """Extrai memória da saída de ``vm_stat`` (macOS), em páginas.
+
+    "Disponível" aproxima o que o macOS pode liberar sem swap:
+    páginas livres + inativas + especulativas.
+    """
+    paginas: dict[str, int] = {}
+    for linha in texto.splitlines():
+        m = re.match(r"Pages ([^:]+):\s+(\d+)\.", linha.strip())
+        if m:
+            paginas[m.group(1).strip().lower()] = int(m.group(2))
+    if not paginas or tamanho_pagina <= 0:
+        return {}
+    disponivel = (
+        paginas.get("free", 0) + paginas.get("inactive", 0) + paginas.get("speculative", 0)
+    )
+    return {
+        "memoria_disponivel_bytes": disponivel * tamanho_pagina,
+        "memoria_livre_bytes": paginas.get("free", 0) * tamanho_pagina,
+    }
+
+
+def parse_kern_boottime(texto: str) -> int | None:
+    """Extrai o epoch de boot de ``sysctl -n kern.boottime`` (macOS/BSD).
+
+    Formato: ``{ sec = 1765000000, usec = 123456 } ...``.
+    """
+    m = re.search(r"sec\s*=\s*(\d+)", texto)
+    return int(m.group(1)) if m else None
+
+
 def parse_ip_addr_output(texto: str) -> list[dict]:
     """Extrai interfaces e IPs da saída de ``ip -o addr show``."""
     por_nome: dict[str, dict] = {}
@@ -305,7 +377,7 @@ def parse_ps_aux(texto: str, limite: int = 10) -> list[dict]:
             }
         )
     processos.sort(key=lambda p: p["memoria_percentual"], reverse=True)
-    return processos[:limite] if limite else processos
+    return processos[: max(0, limite)]
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +430,59 @@ def _memoria() -> dict:
         livre = os.sysconf("SC_AVPHYS_PAGES") * pagina
         return {"memoria_total_bytes": int(total), "memoria_disponivel_bytes": int(livre)}
     except (ValueError, OSError, AttributeError):
+        pass
+    if platform.system() == "Darwin":
+        return _memoria_macos()
+    if platform.system() == "Windows":
+        return _memoria_windows()
+    return {}
+
+
+def _memoria_macos() -> dict:
+    """Memória no macOS via sysctl (total/página) + vm_stat (disponível)."""
+    resultado: dict = {}
+    try:
+        total_txt = _executar(["sysctl", "-n", "hw.memsize"])
+        if total_txt:
+            resultado["memoria_total_bytes"] = int(total_txt.strip())
+        pagina_txt = _executar(["sysctl", "-n", "hw.pagesize"])
+        vm_stat = _executar(["vm_stat"])
+        if pagina_txt and vm_stat:
+            resultado.update(parse_vm_stat(vm_stat, int(pagina_txt.strip())))
+    except (ValueError, OSError):
+        return resultado
+    return resultado
+
+
+def _memoria_windows() -> dict:
+    """Memória no Windows via GlobalMemoryStatusEx (ctypes, sem dependências)."""
+    try:
+        import ctypes
+
+        class _MemoriaStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoriaStatus()
+        status.dwLength = ctypes.sizeof(_MemoriaStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+            return {}
+        return {
+            "memoria_total_bytes": int(status.ullTotalPhys),
+            "memoria_disponivel_bytes": int(status.ullAvailPhys),
+            "swap_total_bytes": int(status.ullTotalPageFile),
+            "swap_livre_bytes": int(status.ullAvailPageFile),
+        }
+    except Exception:
         return {}
 
 
@@ -371,6 +496,19 @@ def _uptime_segundos() -> float | None:
     texto = _ler_arquivo("/proc/uptime")
     if texto:
         return parse_proc_uptime(texto)
+    if platform.system() == "Darwin":
+        boot_txt = _executar(["sysctl", "-n", "kern.boottime"])
+        boot = parse_kern_boottime(boot_txt) if boot_txt else None
+        if boot:
+            return max(0.0, datetime.now(timezone.utc).timestamp() - boot)
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+
+            ms = ctypes.windll.kernel32.GetTickCount64()  # type: ignore[attr-defined]
+            return ms / 1000.0
+        except Exception:
+            return None
     return None
 
 
@@ -389,6 +527,13 @@ def _cpu_info() -> dict:
                 info["cpu_fisicos"] = int(fisicos)
         except Exception:
             pass
+    if not info["cpu_modelo"]:
+        if platform.system() == "Darwin":
+            marca = _executar(["sysctl", "-n", "machdep.cpu.brand_string"])
+            if marca:
+                info["cpu_modelo"] = marca.strip() or None
+        elif platform.system() == "Windows":
+            info["cpu_modelo"] = os.environ.get("PROCESSOR_IDENTIFIER") or None
     return info
 
 
@@ -437,6 +582,12 @@ def coletar_sistema() -> dict:
         "python_versao": platform.python_version(),
         "diretorio_home": str(Path.home()),
     }
+
+
+def _eh_familia_mac(familia) -> bool:
+    """True para a família de endereços MAC do psutil (AF_PACKET/AF_LINK)."""
+    nome = getattr(familia, "name", None) or str(familia)
+    return nome.endswith(("AF_PACKET", "AF_LINK"))
 
 
 def coletar_rede() -> dict:
@@ -492,8 +643,7 @@ def coletar_rede() -> dict:
         except (OSError, AttributeError):
             interfaces = []
 
-    if "127.0.0.1" not in ips:
-        ips.add("127.0.0.1")
+    # Não inventa 127.0.0.1: o loopback só entra se alguma fonte o viu.
 
     try:
         fqdn = socket.getfqdn()
@@ -563,9 +713,28 @@ def _deduplicar_particoes(particoes: list[dict]) -> list[dict]:
     return sorted(por_fs.values(), key=lambda p: p["ponto_montagem"])
 
 
+def _drives_windows() -> list[str]:
+    """Lista as unidades do Windows (``C:\\``, ``D:\\``...) sem psutil."""
+    listar = getattr(os, "listdrives", None)  # Python 3.12+
+    if callable(listar):
+        try:
+            return list(listar())
+        except OSError:
+            return []
+    import string
+
+    return [
+        f"{letra}:\\"
+        for letra in string.ascii_uppercase
+        if Path(f"{letra}:\\").exists()
+    ]
+
+
 def coletar_disco() -> dict:
     """Coleta uso da raiz e das partições montadas."""
-    raiz = {"ponto_montagem": "/", **_uso_disco("/")}
+    # No Windows a "raiz" é a unidade atual (ex.: C:\\), não "/".
+    ancora = Path.cwd().anchor or "/"
+    raiz = {"ponto_montagem": ancora, **_uso_disco(ancora)}
     particoes: list[dict] = []
 
     if psutil is not None:
@@ -581,6 +750,17 @@ def coletar_disco() -> dict:
                 )
         except Exception:
             particoes = []
+
+    if not particoes and platform.system() == "Windows":
+        particoes = [
+            {
+                "dispositivo": drive,
+                "ponto_montagem": drive,
+                "tipo_fs": None,
+                **_uso_disco(drive),
+            }
+            for drive in _drives_windows()
+        ]
 
     if not particoes:
         texto = _ler_arquivo("/proc/mounts")
@@ -666,6 +846,11 @@ def coletar_portas() -> list[dict]:
                 if portas:
                     break
 
+    if not portas and platform.system() == "Windows":
+        saida = _executar(["netstat", "-ano", "-p", "TCP"])
+        if saida:
+            portas = parse_netstat_windows(saida)
+
     if not portas:
         texto4 = _ler_arquivo("/proc/net/tcp")
         if texto4:
@@ -683,30 +868,42 @@ def coletar_portas() -> list[dict]:
 
 def coletar_processos(limite: int = 10) -> list[dict]:
     """Coleta os principais processos por uso de memória, sem privilégios."""
+    limite = max(0, limite)
+    if limite == 0:
+        return []
     if psutil is not None:
         try:
-            processos = []
-            for proc in psutil.process_iter(
-                ["pid", "name", "username", "cpu_percent", "memory_percent"]
-            ):
+            # cpu_percent() só é válido a partir da 2ª medição: a 1ª chamada
+            # "arma" o contador e sempre retorna 0.0.
+            procs = list(psutil.process_iter(["pid", "name", "username"]))
+            for proc in procs:
                 try:
-                    info = proc.info
+                    proc.cpu_percent(None)
                 except Exception:
                     continue
-                processos.append(
-                    {
-                        "pid": int(info["pid"]),
-                        "nome": info.get("name"),
-                        "comando": info.get("name"),
-                        "usuario": info.get("username"),
-                        "cpu_percentual": round(float(info.get("cpu_percent") or 0.0), 2),
-                        "memoria_percentual": round(
-                            float(info.get("memory_percent") or 0.0), 2
-                        ),
-                    }
-                )
+            import time as _time
+
+            _time.sleep(0.05)
+            processos = []
+            for proc in procs:
+                try:
+                    info = proc.info
+                    processos.append(
+                        {
+                            "pid": int(info["pid"]),
+                            "nome": info.get("name"),
+                            "comando": info.get("name"),
+                            "usuario": info.get("username"),
+                            "cpu_percentual": round(float(proc.cpu_percent(None) or 0.0), 2),
+                            "memoria_percentual": round(
+                                float(proc.memory_percent() or 0.0), 2
+                            ),
+                        }
+                    )
+                except Exception:
+                    continue
             processos.sort(key=lambda p: p["memoria_percentual"], reverse=True)
-            return processos[:limite] if limite else processos
+            return processos[:limite]
         except Exception:
             pass
 
@@ -735,30 +932,45 @@ def coletar_processos(limite: int = 10) -> list[dict]:
                 }
             )
     processos.sort(key=lambda p: p["pid"])
-    return processos[:limite] if limite else processos
+    return processos[:limite]
 
 
 def _seguro(funcao, padrao):
+    """Executa um coletor isolando a falha. Retorna (valor, erro|None)."""
     try:
-        return funcao()
+        return funcao(), None
     except Exception as exc:  # coleta parcial é melhor que nenhuma
-        if isinstance(padrao, dict):
-            return {**padrao, "erro": str(exc)}
-        return padrao
+        return padrao, str(exc)
 
 
 def montar_relatorio(incluir_processos: bool = True, limite_processos: int = 10) -> dict:
-    """Monta o relatório completo de inventário."""
-    return {
-        "gerado_em": datetime.now(timezone.utc).isoformat(),
-        "versao_relatorio": "1.0",
-        "sistema": _seguro(coletar_sistema, {}),
-        "rede": _seguro(coletar_rede, {}),
-        "disco": _seguro(coletar_disco, {}),
-        "portas": _seguro(coletar_portas, []),
+    """Monta o relatório completo de inventário.
+
+    Falhas de coleta não abortam o relatório: a seção afetada vem com o
+    valor padrão (``{}``/``[]``) e a causa é registrada na chave ``erros``
+    (presente apenas quando alguma seção falhou).
+    """
+    secoes = {
+        "sistema": (coletar_sistema, {}),
+        "rede": (coletar_rede, {}),
+        "disco": (coletar_disco, {}),
+        "portas": (coletar_portas, []),
         "processos": (
-            _seguro(lambda: coletar_processos(limite_processos), [])
+            (lambda: coletar_processos(limite_processos), [])
             if incluir_processos
-            else []
+            else (lambda: [], [])
         ),
     }
+    relatorio: dict = {
+        "gerado_em": datetime.now(timezone.utc).isoformat(),
+        "versao_relatorio": "1.0",
+    }
+    erros: dict[str, str] = {}
+    for nome, (funcao, padrao) in secoes.items():
+        valor, erro = _seguro(funcao, padrao)
+        relatorio[nome] = valor
+        if erro is not None:
+            erros[nome] = erro
+    if erros:
+        relatorio["erros"] = erros
+    return relatorio
